@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
-	"github.com/microcosm-cc/bluemonday"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,7 +21,7 @@ func testApp(t *testing.T) *app {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &app{db: db, cfg: config{domain: "example.com", attachmentDir: filepath.Join(dir, "attachments"), ttl: time.Hour}, clients: make(map[string]map[*websocket.Conn]struct{}), cleaner: bluemonday.UGCPolicy()}
+	a := newApp(db, config{domain: "example.com", attachmentDir: filepath.Join(dir, "attachments"), ttl: time.Hour, maxStorage: 1 << 30, maxMailboxSize: 100 << 20, maxMailboxes: 1000})
 	if err := os.MkdirAll(a.cfg.attachmentDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

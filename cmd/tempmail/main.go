@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/netip"
@@ -26,7 +27,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jhillyerd/enmime"
 	"github.com/microcosm-cc/bluemonday"
-	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
 )
 
@@ -34,6 +34,8 @@ type config struct {
 	domain, dbPath, attachmentDir, httpAddr, smtpAddr string
 	adminPassword, publicIP                           string
 	ttl                                               time.Duration
+	maxStorage, maxMailboxSize                        int64
+	maxMailboxes                                      int
 }
 
 type session struct{ MailboxID, Address string }
@@ -47,7 +49,10 @@ type app struct {
 	cleaner  *bluemonday.Policy
 
 	adminSessions sync.Map // token -> expiry time
-	loginMu       sync.Mutex
+	createLimit   *rateLimiter
+	loginLimit    *rateLimiter
+	bcryptSlots   chan struct{}
+	storeMu       sync.Mutex   // keeps the quota check and the insert together
 	smtpError     atomic.Value // string, set when the SMTP listener stops
 
 	dns        dnsClient
@@ -79,11 +84,14 @@ func main() {
 	if err := os.MkdirAll(cfg.attachmentDir, 0o755); err != nil {
 		log.Fatal(err)
 	}
+	cfg.maxStorage = int64(envInt("MAX_STORAGE_MB", 1024)) << 20
+	cfg.maxMailboxSize = int64(envInt("MAX_MAILBOX_MB", 100)) << 20
+	cfg.maxMailboxes = envInt("MAX_MAILBOXES", 1000)
 	db, err := sql.Open("sqlite", cfg.dbPath+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		log.Fatal(err)
 	}
-	a := &app{db: db, cfg: cfg, clients: make(map[string]map[*websocket.Conn]struct{}), cleaner: bluemonday.UGCPolicy(), dns: newPublicDNS(), detectIP: fetchPublicIP, probeSMTP: probeSMTP}
+	a := newApp(db, cfg)
 	if err := a.initDB(); err != nil {
 		log.Fatal(err)
 	}
@@ -97,8 +105,26 @@ func main() {
 	if len(domains) == 0 {
 		log.Print("no domain yet: open the web UI to finish setup")
 	}
-	log.Fatal(http.ListenAndServe(cfg.httpAddr, a.routes()))
+	log.Fatal(newHTTPServer(cfg.httpAddr, a.routes()).ListenAndServe())
 }
+
+func newApp(db *sql.DB, cfg config) *app {
+	return &app{
+		db: db, cfg: cfg, clients: make(map[string]map[*websocket.Conn]struct{}), cleaner: bluemonday.UGCPolicy(),
+		dns: newPublicDNS(), detectIP: fetchPublicIP, probeSMTP: probeSMTP,
+		createLimit: newRateLimiter(20, time.Minute), loginLimit: newRateLimiter(10, 30*time.Second), bcryptSlots: make(chan struct{}, 4),
+	}
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr, Handler: handler, MaxHeaderBytes: 64 << 10,
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
+		WriteTimeout: 5 * time.Minute, IdleTimeout: 2 * time.Minute, // attachments may go to slow clients
+	}
+}
+
+const contentPolicy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 func env(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
@@ -137,6 +163,9 @@ CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
 	if err != nil {
 		return err
 	}
+	if err := a.addMessageSize(); err != nil {
+		return err
+	}
 	return a.initDomains()
 }
 
@@ -155,8 +184,12 @@ func (a *app) routes() http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", contentPolicy)
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
+		} else {
+			// Pages and scripts must match after an upgrade.
+			w.Header().Set("Cache-Control", "no-cache")
 		}
 		mux.ServeHTTP(w, r)
 	})
@@ -181,7 +214,9 @@ func writeError(w http.ResponseWriter, status int, message string) {
 
 func (a *app) authenticate(r *http.Request) (session, bool) {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if token == "" {
+	// Browsers cannot set headers on WebSockets. Elsewhere a token in the URL
+	// would only leak into logs.
+	if token == "" && strings.HasPrefix(r.URL.Path, "/ws/") {
 		token = r.URL.Query().Get("token")
 	}
 	v, ok := a.sessions.Load(token)
@@ -258,7 +293,19 @@ func (a *app) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "retention must be 10m, 1h, 24h, or lifetime")
 		return
 	}
+	if a.rateLimited(w, a.createLimit, clientKey(r)) {
+		return
+	}
 	now, mailboxID := time.Now().UTC(), newID()
+	var active int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM mailboxes WHERE is_preserved=1 OR expires_at>?`, now).Scan(&active); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to count mailboxes")
+		return
+	}
+	if active >= a.cfg.maxMailboxes {
+		writeError(w, http.StatusServiceUnavailable, "mailbox limit reached")
+		return
+	}
 	address := local + "@" + domain
 	var expiresAt any
 	isPreserved := lifetime == 0
@@ -291,11 +338,11 @@ func (a *app) handlePreserve(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &input) {
 		return
 	}
-	if len(input.Password) < 8 || len(input.Password) > 128 {
-		writeError(w, http.StatusBadRequest, "password must be 8-128 characters")
+	if !validPassword(input.Password) {
+		writeError(w, http.StatusBadRequest, "password must be 8-72 bytes")
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
+	hash, err := a.hashPassword(input.Password)
 	if err != nil {
 		writeError(w, 500, "failed to hash password")
 		return
@@ -316,13 +363,18 @@ func (a *app) handleRestore(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &input) {
 		return
 	}
+	key := clientKey(r)
+	if a.rateLimited(w, a.loginLimit, key) {
+		return
+	}
 	var s session
 	var hash string
-	err := a.db.QueryRow(`SELECT id,address,password_hash FROM mailboxes WHERE lower(address)=lower(?) AND is_preserved=1`, strings.TrimSpace(input.Address)).Scan(&s.MailboxID, &s.Address, &hash)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(input.Password)) != nil {
+	err := a.db.QueryRow(`SELECT id,address,COALESCE(password_hash,'') FROM mailboxes WHERE lower(address)=lower(?) AND is_preserved=1`, strings.TrimSpace(input.Address)).Scan(&s.MailboxID, &s.Address, &hash)
+	if !a.checkPassword(hash, input.Password) || err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid address or password")
 		return
 	}
+	a.loginLimit.reset(key)
 	token := newID()
 	a.sessions.Store(token, s)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "address": s.Address, "expires_at": nil, "is_preserved": true})
@@ -476,13 +528,48 @@ func (a *app) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(1024)
 	a.mu.Lock()
+	if len(a.clients[s.MailboxID]) >= maxSocketsPerBox {
+		a.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	if a.clients[s.MailboxID] == nil {
 		a.clients[s.MailboxID] = make(map[*websocket.Conn]struct{})
 	}
 	a.clients[s.MailboxID][conn] = struct{}{}
 	a.mu.Unlock()
-	defer func() { a.mu.Lock(); delete(a.clients[s.MailboxID], conn); a.mu.Unlock(); _ = conn.Close() }()
+	done := make(chan struct{})
+	defer func() {
+		close(done)
+		a.mu.Lock()
+		delete(a.clients[s.MailboxID], conn)
+		if len(a.clients[s.MailboxID]) == 0 {
+			delete(a.clients, s.MailboxID)
+		}
+		a.mu.Unlock()
+		_ = conn.Close()
+	}()
+	// Pings find clients that vanished without closing the connection.
+	alive := func(string) error { return conn.SetReadDeadline(time.Now().Add(90 * time.Second)) }
+	_ = alive("")
+	conn.SetPongHandler(alive)
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)) != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
 	for {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			return
@@ -494,6 +581,8 @@ func (a *app) notify(mailboxID string, event any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for conn := range a.clients[mailboxID] {
+		// Without a deadline one stalled browser would block all delivery.
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if err := conn.WriteJSON(event); err != nil {
 			_ = conn.Close()
 			delete(a.clients[mailboxID], conn)
@@ -525,6 +614,7 @@ func (a *app) cleanupExpired() {
 		}
 	}
 	_, _ = a.db.Exec(`DELETE FROM mailboxes WHERE is_preserved=0 AND expires_at<?`, time.Now().UTC())
+	a.dropStaleSessions()
 }
 
 type smtpBackend struct{ app *app }
@@ -571,6 +661,14 @@ func (a *app) storeMessage(recipient, envelopeFrom string, raw []byte) error {
 	if err := a.db.QueryRow(`SELECT id FROM mailboxes WHERE lower(address)=?`, recipient).Scan(&mailboxID); err != nil {
 		return err
 	}
+	a.storeMu.Lock()
+	defer a.storeMu.Unlock()
+	if ok, err := a.hasRoom(mailboxID, int64(len(raw))+messageOverhead); err != nil {
+		return err
+	} else if !ok {
+		log.Printf("message rejected: storage limit reached mailbox=%s", recipient)
+		return &smtp.SMTPError{Code: 452, EnhancedCode: smtp.EnhancedCode{4, 2, 2}, Message: "mailbox full"}
+	}
 	envelope, err := enmime.ReadEnvelope(bytes.NewReader(raw))
 	if err != nil {
 		return fmt.Errorf("parse MIME: %w", err)
@@ -583,12 +681,16 @@ func (a *app) storeMessage(recipient, envelopeFrom string, raw []byte) error {
 	}
 	subject := envelope.GetHeader("Subject")
 	htmlBody := a.cleaner.Sanitize(envelope.HTML)
+	size := int64(messageOverhead + len(envelope.Text) + len(htmlBody))
+	for _, part := range envelope.Attachments {
+		size += int64(len(part.Content))
+	}
 	tx, err := a.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`INSERT INTO messages(id,mailbox_id,sender_name,sender_address,subject,body_text,body_html,received_at) VALUES(?,?,?,?,?,?,?,?)`, messageID, mailboxID, fromName, fromAddress, subject, envelope.Text, htmlBody, now); err != nil {
+	if _, err = tx.Exec(`INSERT INTO messages(id,mailbox_id,sender_name,sender_address,subject,body_text,body_html,received_at,size) VALUES(?,?,?,?,?,?,?,?,?)`, messageID, mailboxID, fromName, fromAddress, subject, envelope.Text, htmlBody, now, size); err != nil {
 		return err
 	}
 	var created []string
@@ -633,7 +735,11 @@ func (a *app) serveSMTP() {
 	server.ReadTimeout, server.WriteTimeout = 30*time.Second, 30*time.Second
 	server.MaxMessageBytes, server.MaxRecipients = 25<<20, 20
 	server.AllowInsecureAuth = false
-	if err := server.ListenAndServe(); err != nil {
+	listener, err := net.Listen("tcp", server.Addr)
+	if err == nil {
+		err = server.Serve(newConnLimiter(listener))
+	}
+	if err != nil {
 		a.smtpError.Store(err.Error())
 		log.Printf("SMTP server stopped: %v", err)
 	}

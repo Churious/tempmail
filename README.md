@@ -60,6 +60,9 @@ docker compose up -d --build
 | `DB_PATH` | `./data/tempmail.db` | SQLite 경로 / SQLite path |
 | `ATTACHMENT_DIR` | `./data/attachments` | 첨부파일 경로 / Attachment path |
 | `DEFAULT_TTL_HOURS` | `1` | 생성 요청에서 `retention`을 생략했을 때 적용할 TTL(양의 정수, 시간 단위) |
+| `MAX_STORAGE_MB` | `1024` | 전체 메일 저장 한도 / Total mail storage |
+| `MAX_MAILBOX_MB` | `100` | 메일함 하나의 저장 한도 / Storage per mailbox |
+| `MAX_MAILBOXES` | `1000` | 동시에 유지할 메일함 개수 / Active mailboxes |
 | `HTTP_ADDR` | `:8080` | HTTP listen address |
 | `SMTP_ADDR` | `:25` | SMTP listen address |
 
@@ -81,6 +84,12 @@ go build ./cmd/tempmail
 go test ./...
 ```
 
+`web/index.html`이나 `web/app.js`에서 Tailwind 클래스를 바꾸면 CSS를 다시 만드세요. / Rebuild the CSS after changing Tailwind classes:
+
+```bash
+npx tailwindcss@3.4.19 -c tailwind.config.js -i tailwind.src.css -o web/tailwind.css --minify
+```
+
 SQLite 드라이버는 순수 Go로 빌드되므로 로컬에 GCC가 필요하지 않습니다.
 
 ## 운영 주의사항 · Production notes
@@ -90,7 +99,10 @@ SQLite 드라이버는 순수 Go로 빌드되므로 로컬에 GCC가 필요하�
 - DNS 점검은 `1.1.1.1`과 `8.8.8.8`에 도메인을 조회합니다. 접속 주소로 공인 IP를 알 수 없으면 `checkip.amazonaws.com` 또는 `api.ipify.org`에 요청하며, `PUBLIC_IP`를 설정하면 요청하지 않습니다.
 - 메일함 생성에는 로그인이 필요 없습니다. 혼자 쓰려면 웹 UI 접근을 프록시나 방화벽에서 제한하세요.
 - 수신 전용 서비스이며 외부 메일 릴레이를 제공하지 않습니다.
-- 웹 UI는 Tailwind Play CDN과 jsDelivr의 DOMPurify를 사용합니다. 브라우저가 두 CDN에 접근할 수 없는 완전한 오프라인 환경에서는 스타일과 HTML 메일 본문 표시가 정상 동작하지 않을 수 있습니다. 현재 배포물은 완전한 오프라인 self-hosted 프런트엔드 구성이 아닙니다.
+- 웹 UI에 필요한 스크립트와 스타일은 모두 저장소에 포함되어 있어 외부 CDN에 접속하지 않습니다.
+- 메일 속 외부 이미지는 기본으로 차단하며, 메일마다 **이미지 표시**를 눌러 볼 수 있습니다.
+- 요청 횟수는 IP별로 제한합니다. 리버스 프록시는 `X-Forwarded-For`를 전달해야 하며, 그러지 않으면 모든 사용자가 한 사람으로 계산됩니다.
+- 저장 용량이나 메일함 개수가 한도에 도달하면 새 메일이나 새 메일함을 거부합니다. 환경변수로 조정하세요: `MAX_STORAGE_MB`, `MAX_MAILBOX_MB`, `MAX_MAILBOXES`.
 
 ## 문서 · Documentation
 
