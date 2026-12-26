@@ -9,7 +9,6 @@ services:
     volumes:
       - ./data:/app/data
     environment:
-      DOMAIN: yourdomain.com
       DB_PATH: /app/data/tempmail.db
       ATTACHMENT_DIR: /app/data/attachments
       DEFAULT_TTL_HOURS: "1"

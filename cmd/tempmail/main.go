@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -12,11 +13,13 @@ import (
 	"log"
 	"net/http"
 	"net/mail"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-smtp"
@@ -29,6 +32,7 @@ import (
 
 type config struct {
 	domain, dbPath, attachmentDir, httpAddr, smtpAddr string
+	adminPassword, publicIP                           string
 	ttl                                               time.Duration
 }
 
@@ -41,13 +45,28 @@ type app struct {
 	clients  map[string]map[*websocket.Conn]struct{}
 	mu       sync.Mutex
 	cleaner  *bluemonday.Policy
+
+	adminSessions sync.Map // token -> expiry time
+	loginMu       sync.Mutex
+	smtpError     atomic.Value // string, set when the SMTP listener stops
+
+	dns        dnsClient
+	detectIP   func(context.Context) (netip.Addr, bool)
+	probeSMTP  func(ctx context.Context, address, banner string) bool
+	ipMu       sync.Mutex
+	detectedIP netip.Addr
+	detectedAt time.Time
 }
+
+const smtpBanner = "tempmail"
 
 var upgrader = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
 func main() {
 	cfg := config{
-		domain:        env("DOMAIN", "localhost"),
+		domain:        env("DOMAIN", ""),
+		adminPassword: env("ADMIN_PASSWORD", ""),
+		publicIP:      env("PUBLIC_IP", ""),
 		dbPath:        env("DB_PATH", "./data/tempmail.db"),
 		attachmentDir: env("ATTACHMENT_DIR", "./data/attachments"),
 		httpAddr:      env("HTTP_ADDR", ":8080"),
@@ -64,13 +83,20 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	a := &app{db: db, cfg: cfg, clients: make(map[string]map[*websocket.Conn]struct{}), cleaner: bluemonday.UGCPolicy()}
+	a := &app{db: db, cfg: cfg, clients: make(map[string]map[*websocket.Conn]struct{}), cleaner: bluemonday.UGCPolicy(), dns: newPublicDNS(), detectIP: fetchPublicIP, probeSMTP: probeSMTP}
 	if err := a.initDB(); err != nil {
 		log.Fatal(err)
 	}
 	go a.cleanupLoop()
 	go a.serveSMTP()
-	log.Printf("HTTP %s, SMTP %s, domain %s", cfg.httpAddr, cfg.smtpAddr, cfg.domain)
+	domains, err := a.domainNames()
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("HTTP %s, SMTP %s, domains %v", cfg.httpAddr, cfg.smtpAddr, domains)
+	if len(domains) == 0 {
+		log.Print("no domain yet: open the web UI to finish setup")
+	}
 	log.Fatal(http.ListenAndServe(cfg.httpAddr, a.routes()))
 }
 
@@ -108,7 +134,10 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE INDEX IF NOT EXISTS idx_messages_mailbox_received ON messages(mailbox_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	return a.initDomains()
 }
 
 func (a *app) routes() http.Handler {
@@ -120,6 +149,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("/api/v1/messages/", a.handleMessage)
 	mux.HandleFunc("/api/v1/attachments/", a.handleAttachment)
 	mux.HandleFunc("/ws/", a.handleWS)
+	a.registerAdminRoutes(mux)
 	mux.Handle("/", http.FileServer(http.Dir("./web")))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -180,6 +210,7 @@ func (a *app) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 	}
 	var input struct {
 		LocalPart string `json:"local_part"`
+		Domain    string `json:"domain"`
 		Retention string `json:"retention"`
 	}
 	if !decodeJSON(w, r, &input) {
@@ -191,6 +222,22 @@ func (a *app) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validLocalPart(local) {
 		writeError(w, http.StatusBadRequest, "local_part must be 3-32 lowercase letters, numbers, - or _")
+		return
+	}
+	domain := strings.ToLower(strings.TrimSpace(input.Domain))
+	if domain == "" {
+		names, err := a.domainNames()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to list domains")
+			return
+		}
+		if len(names) == 0 {
+			writeError(w, http.StatusConflict, "no domain configured")
+			return
+		}
+		domain = names[0]
+	} else if !a.domainExists(domain) {
+		writeError(w, http.StatusBadRequest, "unknown domain")
 		return
 	}
 	retention := strings.TrimSpace(input.Retention)
@@ -212,7 +259,7 @@ func (a *app) handleMailboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now, mailboxID := time.Now().UTC(), newID()
-	address := local + "@" + strings.ToLower(a.cfg.domain)
+	address := local + "@" + domain
 	var expiresAt any
 	isPreserved := lifetime == 0
 	if !isPreserved {
@@ -493,6 +540,10 @@ func (b *smtpBackend) NewSession(*smtp.Conn) (smtp.Session, error) {
 func (s *smtpSession) Mail(from string, _ *smtp.MailOptions) error { s.from = from; return nil }
 func (s *smtpSession) Rcpt(to string, _ *smtp.RcptOptions) error {
 	to = strings.ToLower(strings.TrimSpace(to))
+	_, domain, _ := strings.Cut(to, "@")
+	if !s.app.domainExists(domain) {
+		return &smtp.SMTPError{Code: 550, Message: "mailbox unavailable"}
+	}
 	var count int
 	if err := s.app.db.QueryRow(`SELECT COUNT(*) FROM mailboxes WHERE lower(address)=? AND (is_preserved=1 OR expires_at>?)`, to, time.Now().UTC()).Scan(&count); err != nil || count == 0 {
 		return &smtp.SMTPError{Code: 550, Message: "mailbox unavailable"}
@@ -568,17 +619,22 @@ func (a *app) storeMessage(recipient, envelopeFrom string, raw []byte) error {
 		}
 		return err
 	}
+	_, domain, _ := strings.Cut(recipient, "@")
+	if _, err := a.db.Exec(`UPDATE domains SET first_mail_at=? WHERE name=? AND first_mail_at IS NULL`, now, domain); err != nil {
+		log.Printf("failed to record first mail domain=%s: %v", domain, err)
+	}
 	a.notify(mailboxID, map[string]any{"type": "new_message", "id": messageID, "subject": subject, "received_at": now})
 	return nil
 }
 
 func (a *app) serveSMTP() {
 	server := smtp.NewServer(&smtpBackend{app: a})
-	server.Addr, server.Domain = a.cfg.smtpAddr, a.cfg.domain
+	server.Addr, server.Domain = a.cfg.smtpAddr, smtpBanner
 	server.ReadTimeout, server.WriteTimeout = 30*time.Second, 30*time.Second
 	server.MaxMessageBytes, server.MaxRecipients = 25<<20, 20
 	server.AllowInsecureAuth = false
 	if err := server.ListenAndServe(); err != nil {
+		a.smtpError.Store(err.Error())
 		log.Printf("SMTP server stopped: %v", err)
 	}
 }

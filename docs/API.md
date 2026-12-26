@@ -13,6 +13,22 @@ Protected endpoints use `Authorization: Bearer <token>`.
 | GET | `/api/v1/attachments/:id/download` | Download attachment |
 | WS | `/ws/:address?token=<token>` | Live events |
 
+## Domains
+
+`POST /api/v1/mailboxes` accepts an optional `domain`. When omitted, the first domain added is used.
+
+`GET /api/v1/setup` is public and returns `admin_configured` and the list of `domains`. The endpoints below need the bearer token returned by `admin/setup` or `admin/login`, valid for 12 hours or until the server restarts.
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/v1/admin/setup` | Set the admin password (first run only, no token) |
+| POST | `/api/v1/admin/login` | Log in (no token) |
+| GET, POST | `/api/v1/admin/domains` | List or add domains |
+| GET | `/api/v1/admin/domains/:domain` | DNS records to register, DNS provider, existing MX |
+| POST | `/api/v1/admin/domains/:domain/check` | Check A/AAAA, MX, and port 25 |
+| DELETE | `/api/v1/admin/domains/:domain` | Remove a domain |
+| PUT | `/api/v1/admin/public-ip` | Override the public IP; an empty value restores detection |
+
 ## Mailbox retention
 
 `POST /api/v1/mailboxes` accepts an optional `retention` value: `10m`, `1h`, `24h`, or `lifetime`. When the field is omitted, the server applies `DEFAULT_TTL_HOURS` and returns the effective value in the `retention` response field.
