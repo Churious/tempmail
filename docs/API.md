@@ -13,6 +13,8 @@ Protected endpoints use `Authorization: Bearer <token>`.
 | GET | `/api/v1/attachments/:id/download` | Download attachment |
 | WS | `/ws/:address?token=<token>` | Live events |
 
+The `token` query parameter works only for `/ws/`. Too many requests return `429`, and creating a mailbox when the server is at its limit returns `503`.
+
 ## Domains
 
 `POST /api/v1/mailboxes` accepts an optional `domain`. When omitted, the first domain added is used.
@@ -40,6 +42,6 @@ Protected endpoints use `Authorization: Bearer <token>`.
 }
 ```
 
-Creating a mailbox with `lifetime` disables automatic expiration but does not set a recovery password. Its in-memory token becomes invalid when the server restarts. To make a temporary mailbox recoverable, call `POST /api/v1/mailboxes/preserve` with its bearer token and a password of 8–128 characters before access is lost. A preserved mailbox can then obtain a new token through `POST /api/v1/mailboxes/restore`.
+Creating a mailbox with `lifetime` disables automatic expiration but does not set a recovery password. Its in-memory token becomes invalid when the server restarts. To make a temporary mailbox recoverable, call `POST /api/v1/mailboxes/preserve` with its bearer token and a password of 8–72 bytes before access is lost. A preserved mailbox can then obtain a new token through `POST /api/v1/mailboxes/restore`.
 
 Deleting a message through `DELETE /api/v1/messages/:id` also deletes every attachment linked to that message. Individual attachment deletion is not supported.

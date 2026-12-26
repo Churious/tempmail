@@ -11,8 +11,6 @@ import (
 	"net/netip"
 	"strings"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
 const adminSessionTTL = 12 * time.Hour
@@ -155,8 +153,7 @@ func (a *app) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &input) {
 		return
 	}
-	// bcrypt only accepts up to 72 bytes.
-	if len(input.Password) < 8 || len(input.Password) > 72 {
+	if !validPassword(input.Password) {
 		writeError(w, http.StatusBadRequest, "password must be 8-72 bytes")
 		return
 	}
@@ -164,13 +161,13 @@ func (a *app) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "admin password is already set")
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
+	hash, err := a.hashPassword(input.Password)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to hash password")
 		return
 	}
 	// The insert decides the winner when two first-run requests race.
-	result, err := a.db.Exec(`INSERT OR IGNORE INTO settings(key,value) VALUES('admin_password_hash',?)`, string(hash))
+	result, err := a.db.Exec(`INSERT OR IGNORE INTO settings(key,value) VALUES('admin_password_hash',?)`, hash)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save password")
 		return
@@ -189,20 +186,21 @@ func (a *app) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &input) {
 		return
 	}
-	// One attempt at a time, with a pause after failures, slows down guessing.
-	a.loginMu.Lock()
-	defer a.loginMu.Unlock()
+	key := clientKey(r)
+	if a.rateLimited(w, a.loginLimit, key) {
+		return
+	}
 	var ok bool
 	if a.cfg.adminPassword != "" {
 		ok = subtle.ConstantTimeCompare([]byte(a.cfg.adminPassword), []byte(input.Password)) == 1
 	} else {
-		ok = bcrypt.CompareHashAndPassword([]byte(a.setting("admin_password_hash")), []byte(input.Password)) == nil
+		ok = a.checkPassword(a.setting("admin_password_hash"), input.Password)
 	}
 	if !ok {
-		time.Sleep(500 * time.Millisecond)
 		writeError(w, http.StatusUnauthorized, "invalid password")
 		return
 	}
+	a.loginLimit.reset(key)
 	a.issueAdminToken(w, http.StatusOK)
 }
 

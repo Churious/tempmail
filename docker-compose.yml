@@ -1,8 +1,12 @@
 services:
   tempmail:
-    build: .
+    build:
+      context: .
+      pull: true
     container_name: tempmail_server
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "25:25"
       - "7200:8080"

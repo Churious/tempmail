@@ -29,6 +29,16 @@ Domains are stored in SQLite and managed from the web UI with the admin password
 
 Mount `./data` to `/app/data`; it contains the SQLite database and attachments. Back up both together. Authentication tokens are stored only in server memory, while password hashes for explicitly preserved mailboxes are stored in SQLite.
 
-## Frontend network dependency
+## Limits
 
-The current web UI loads Tailwind Play CDN and DOMPurify from jsDelivr. Client browsers therefore need internet access to those CDNs. Bundle these dependencies locally before deploying into a fully offline network.
+Login and restore attempts allow a burst of 10 per client, then one every 30 seconds. Mailbox creation allows a burst of 20, then one per minute. Behind a reverse proxy, forward `X-Forwarded-For` so clients are told apart; it is only trusted from private or loopback addresses.
+
+Mail beyond `MAX_STORAGE_MB` or `MAX_MAILBOX_MB` is refused with a temporary SMTP error, so senders retry later. SMTP accepts 40 connections at once, 10 per public address.
+
+## Container user
+
+The container starts as root only to give `/app/data` to the unprivileged `tempmail` user (UID 10001), then runs as that user. Files in `./data` on the host therefore belong to UID 10001.
+
+## Updating
+
+Rebuild with `docker compose up -d --build`. The compose file pulls the current Go base image each time, which picks up Go security fixes.
